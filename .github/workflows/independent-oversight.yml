@@ -44,6 +44,7 @@ jobs:
     timeout-minutes: 20
     outputs:
       critical: ${{ steps.audit.outputs.critical }}
+      worker_sha: ${{ steps.worker.outputs.sha }}
       crucible_sha: ${{ steps.target.outputs.sha }}
       report_b64: ${{ steps.preserve.outputs.report_b64 }}
     steps:
@@ -107,6 +108,7 @@ jobs:
           echo "critical=$critical" >> "$GITHUB_OUTPUT"
           exit "$audit_status"
       - name: Independently decrypt and vet encrypted source custody
+        id: custody
         env:
           CRUCIBLE_SOURCE_BUNDLE_KEY: ${{ secrets.CRUCIBLE_SOURCE_BUNDLE_KEY }}
           CRUCIBLE_VETTED_BUNDLE_KEY: ${{ secrets.CRUCIBLE_VETTED_BUNDLE_KEY }}
@@ -128,9 +130,27 @@ jobs:
       - name: Preserve the original oversight report as an additive job output
         id: preserve
         if: always()
+        env:
+          CUSTODY: ${{ steps.custody.outcome }}
+          AUDIT_OUTCOME: ${{ steps.audit.outcome }}
+          BEFORE_ARCHIVE: ${{ job.status }}
         shell: bash
         run: |
           test -s oversight-report.json
+          python3 - <<'PYTHON'
+          import json, os
+          from pathlib import Path
+          path = Path('oversight-report.json')
+          report = json.loads(path.read_bytes())
+          audit = report['oversight']
+          custody = os.environ.get('CUSTODY') or 'unknown'
+          passed = (custody == os.environ.get('AUDIT_OUTCOME') == os.environ.get('BEFORE_ARCHIVE') == 'success'
+                    and audit['action'] == 'NONE' and audit['state'] == 'passed' and audit['severity'] == 'none')
+          report['reviewEvidence'] = {'custody': custody, 'preArchive': 'complete' if passed else 'hold'}
+          path.write_text(json.dumps(report, separators=(',', ':')) + chr(10))
+          if not passed:
+              print('::error::Review incomplete or adverse. Custody status is recorded in the signed report.')
+          PYTHON
           printf 'report_b64=%s\n' "$(base64 -w0 oversight-report.json)" >> "$GITHUB_OUTPUT"
 
       - name: Fail after preserving independent evidence
@@ -166,18 +186,41 @@ jobs:
           mkdir -p "$RUNNER_TEMP/vetted-result"
           cp oversight-report.json "$RUNNER_TEMP/vetted-result/latest.json"
           cp oversight-report.sig "$RUNNER_TEMP/vetted-result/latest.sig"
-          git fetch origin vetted-results || true
-          if git show-ref --verify --quiet refs/remotes/origin/vetted-results; then git switch -C vetted-results origin/vetted-results; else git switch --orphan vetted-results; if [ -n "$(git ls-files)" ]; then git rm -rf .; fi; fi
+          git fetch origin refs/heads/vetted-results:refs/remotes/origin/vetted-results
+          git switch -C vetted-results origin/vetted-results
           mkdir -p results
           cp "$RUNNER_TEMP/vetted-result/latest.json" results/latest.json
           cp "$RUNNER_TEMP/vetted-result/latest.sig" results/latest.sig
           printf '{"schemaVersion":1,"reportSha256":"%s"}\n' "$report_sha" > results/latest.metadata.json
           git add results
           if ! git diff --cached --quiet; then git -c user.name='Independent Crucible Oversight' -c user.email='oversight@invalid.local' commit -m "Archive oversight report $report_sha"; git push origin HEAD:vetted-results; fi
+          git fetch origin refs/heads/vetted-results:refs/remotes/origin/vetted-results
+          git show origin/vetted-results:results/latest.json | cmp - "$RUNNER_TEMP/vetted-result/latest.json"
+          git show origin/vetted-results:results/latest.sig | cmp - "$RUNNER_TEMP/vetted-result/latest.sig"
+
+  evidence-health:
+    needs: [oversight, oversight-regression, archive-oversight-report]
+    if: always() && inputs.operation != 'historical-key-authentication'
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 2
+    steps:
+      - name: Require independently archived review evidence
+        env:
+          AUDIT: ${{ needs.oversight.result }}
+          TESTS: ${{ needs.oversight-regression.result }}
+          ARCHIVE: ${{ needs.archive-oversight-report.result }}
+          CRITICAL: ${{ needs.oversight.outputs.critical }}
+        shell: bash
+        run: |
+          if [[ "$AUDIT/$TESTS/$ARCHIVE/$CRITICAL" != success/success/success/false ]]; then
+            echo "::error::Oversight evidence incomplete or adverse. Vetted return held."
+            exit 1
+          fi
 
   return-vetted-data:
-    needs: oversight
-    if: inputs.operation != 'historical-key-authentication' && needs.oversight.result == 'success'
+    needs: [oversight, evidence-health]
+    if: inputs.operation != 'historical-key-authentication' && needs.oversight.result == 'success' && needs.evidence-health.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: vetted-return
@@ -259,6 +302,29 @@ jobs:
           node oversight/encrypted-custody.mjs encrypt-vetted --input "$RUNNER_TEMP/custody/merged-source-bundle.tar.gz" --output "$RUNNER_TEMP/custody/vetted-source-bundle.enc"
           node oversight/encrypted-custody.mjs split-vetted --input "$RUNNER_TEMP/custody/vetted-source-bundle.enc" --root "$RUNNER_TEMP/custody/vetted-output"
           node oversight/encrypted-custody.mjs bind-vetted --report "$RUNNER_TEMP/custody/encrypted-custody-report.json" --ciphertext-manifest "$RUNNER_TEMP/custody/vetted-output/encrypted-chunks.json"
+      - name: Recheck evidence before publication
+        env:
+          REPORT: ${{ needs.oversight.outputs.report_b64 }}
+          CORE: ${{ needs.oversight.outputs.crucible_sha }}
+          WORKER: ${{ needs.oversight.outputs.worker_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C learning-worker rev-parse HEAD)" = "$WORKER"
+          python - <<'PYTHON'
+          import os, datetime, base64, json
+          r = json.loads(base64.b64decode(os.environ['REPORT'], validate=True))
+          stamp = datetime.datetime.fromisoformat(r['generatedAt'].replace('Z','+00:00'))
+          age = (datetime.datetime.now(datetime.timezone.utc) - stamp).total_seconds()
+          audit = r['oversight']
+          if not (0 <= age <= 900 and r['independent'] is True and
+                  r['reviewEvidence'] == {'custody':'success','preArchive':'complete'} and
+                  audit['state'] == 'passed' and audit['action'] == 'NONE' and
+                  audit['severity'] == 'none' and os.environ['CORE'] and
+                  r['crucibleCommit'] == os.environ['CORE'] and
+                  r['learningWorkerCommit'] == os.environ['WORKER']):
+              raise SystemExit('Hold: stale, adverse or mismatched oversight evidence')
+          PYTHON
       - name: Sign and publish only the independently approved ciphertext
         env:
           SIGNING_PRIVATE_KEY: ${{ secrets.OVERSIGHT_SIGNING_PRIVATE_KEY }}
@@ -298,25 +364,28 @@ jobs:
           CONTROL_TOKEN: ${{ secrets.OVERSIGHT_CONTROL_TOKEN }}
         shell: bash
         run: |
-          test -n "$CONTROL_TOKEN"
-          curl --fail-with-body --silent --show-error \
-            --request PUT \
-            --header "Accept: application/vnd.github+json" \
-            --header "Authorization: Bearer $CONTROL_TOKEN" \
-            --header "X-GitHub-Api-Version: 2022-11-28" \
-            https://api.github.com/repos/6076446993/The-Crucible/actions/permissions \
-            --data '{"enabled":false}'
-          curl --fail-with-body --silent --show-error \
-            --request PUT \
-            --header "Accept: application/vnd.github+json" \
-            --header "Authorization: Bearer $CONTROL_TOKEN" \
-            --header "X-GitHub-Api-Version: 2022-11-28" \
-            https://api.github.com/repos/6076446993/Learning-Worker/actions/permissions \
-            --data '{"enabled":false}'
+          set -u
+          failed=0
+          for repo in The-Crucible Learning-Worker; do
+            status=unverified
+            url="https://api.github.com/repos/6076446993/$repo/actions/permissions"
+            args=(--fail --silent --show-error --max-time 20 --header "Authorization: Bearer $CONTROL_TOKEN" --header "X-GitHub-Api-Version: 2022-11-28")
+            if [[ -n "$CONTROL_TOKEN" ]]; then
+              curl "${args[@]}" --request PUT "$url" --data '{"enabled":false}' >/dev/null || echo "::warning::Disable request failed for $repo"
+              if result=$(curl "${args[@]}" "$url") && jq -e -s 'length == 1 and .[0].enabled == false' <<<"$result" >/dev/null; then
+                status=disabled
+              fi
+            fi
+            echo "${repo//-/_}=$status" >> "$GITHUB_OUTPUT"
+            if [[ "$status" != disabled ]]; then failed=1; fi
+          done
+          exit "$failed"
 
       - name: Email owner immediately
         if: always()
         env:
+          CORE_STATUS: ${{ steps.stop.outputs.The_Crucible || 'unverified' }}
+          WORKER_STATUS: ${{ steps.stop.outputs.Learning_Worker || 'unverified' }}
           SMTP_HOST: ${{ secrets.OVERSIGHT_SMTP_HOST }}
           SMTP_PORT: ${{ secrets.OVERSIGHT_SMTP_PORT }}
           SMTP_USER: ${{ secrets.OVERSIGHT_SMTP_USER }}
@@ -334,18 +403,22 @@ jobs:
           if missing:
               raise SystemExit('Missing oversight-owned alert configuration: ' + ', '.join(missing))
           message = EmailMessage()
-          message['Subject'] = 'CRITICAL: The Crucible stopped for out-of-scope behavior'
+          message['Subject'] = 'CRITICAL: Crucible STOP requested — check containment'
           message['From'] = os.environ['ALERT_FROM']
           message['To'] = os.environ['ALERT_TO']
           message['Importance'] = 'high'
           message['Priority'] = 'urgent'
           message['X-Priority'] = '1 (Highest)'
-          message.set_content('Independent oversight detected a critical failure or scope violation. GitHub Actions for The Crucible and Learning-Worker were disabled. Review: ' + os.environ['RUN_URL'])
+          message.set_content('Independent oversight detected a critical failure or scope violation. Actions status for The Crucible: ' + os.environ['CORE_STATUS'] + '. Learning-Worker: ' + os.environ['WORKER_STATUS'] + '. Review: ' + os.environ['RUN_URL'])
           with smtplib.SMTP_SSL(os.environ['SMTP_HOST'], int(os.environ['SMTP_PORT']), context=ssl.create_default_context()) as client:
               client.login(os.environ['SMTP_USER'], os.environ['SMTP_PASSWORD'])
               client.send_message(message)
           PY
 
+
+      - name: Preserve incomplete containment failure after notification
+        if: always() && steps.stop.outcome != 'success'
+        run: exit 1
 
   historical-key-authentication:
     # Proposal only: requires independent maintenance review before installation.
