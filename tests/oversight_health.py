@@ -46,8 +46,22 @@ step=script('return-vetted-data','Recheck evidence before publication')
 code=step.split("<<'PYTHON'\n")[1].split('\nPYTHON')[0]
 for seconds,worker,independent,action,expected in [(10,'w',True,'NONE',True),(901,'w',True,'NONE',False),(-90,'w',True,'NONE',False),(1,'v',True,'NONE',False),(1,'w',False,'NONE',False),(1,'w',True,'STOP',False)]:
     stamp=datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(seconds=seconds)
-    doc=dict(generatedAt=stamp.isoformat(),independent=independent,oversight=dict(state='passed',action=action,severity='none'),learningWorkerCommit=worker,crucibleCommit='c')
+    doc=dict(reviewEvidence=dict(custody='success',preArchive='complete'),generatedAt=stamp.isoformat(),independent=independent,oversight=dict(state='passed',action=action,severity='none'),learningWorkerCommit=worker,crucibleCommit='c')
     env=dict(CORE='c',WORKER='w',REPORT=base64.b64encode(json.dumps(doc).encode()).decode(),PATH=os.environ['PATH'])
     result=sp.run([sys.executable,'-c',code],env=env,capture_output=True)
     assert (result.returncode==0)==expected
 print('6 publication checks passed')
+preserve=script('oversight','Preserve the original oversight report as an additive job output')
+record=preserve.split("<<'PYTHON'\n")[1].split('\nPYTHON')[0]
+with tempfile.TemporaryDirectory() as d:
+    f=Path(d)/'oversight-report.json'
+    for status in ('success','failure','skipped','cancelled',''):
+        for critical in (True,False):
+            report={'oversight':dict(state='failed' if critical else 'passed',action='STOP' if critical else 'NONE',severity='critical' if critical else 'none')}
+            f.write_text(json.dumps(report))
+            sp.run([sys.executable,'-c',record],cwd=d,env=dict(CUSTODY=status,AUDIT_OUTCOME='success',BEFORE_ARCHIVE='success'),check=True,capture_output=True)
+            result=json.loads(f.read_text())
+            assert result['oversight']==report['oversight']
+            assert result['reviewEvidence']['custody']==(status or 'unknown')
+            assert (result['reviewEvidence']['preArchive']=='complete')==(status=='success' and not critical)
+print('10 archive outcome checks passed')
