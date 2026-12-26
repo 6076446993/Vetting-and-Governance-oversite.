@@ -108,6 +108,7 @@ jobs:
           echo "critical=$critical" >> "$GITHUB_OUTPUT"
           exit "$audit_status"
       - name: Independently decrypt and vet encrypted source custody
+        id: custody
         env:
           CRUCIBLE_SOURCE_BUNDLE_KEY: ${{ secrets.CRUCIBLE_SOURCE_BUNDLE_KEY }}
           CRUCIBLE_VETTED_BUNDLE_KEY: ${{ secrets.CRUCIBLE_VETTED_BUNDLE_KEY }}
@@ -129,9 +130,27 @@ jobs:
       - name: Preserve the original oversight report as an additive job output
         id: preserve
         if: always()
+        env:
+          CUSTODY: ${{ steps.custody.outcome }}
+          AUDIT_OUTCOME: ${{ steps.audit.outcome }}
+          BEFORE_ARCHIVE: ${{ job.status }}
         shell: bash
         run: |
           test -s oversight-report.json
+          python3 - <<'PYTHON'
+          import json, os
+          from pathlib import Path
+          path = Path('oversight-report.json')
+          report = json.loads(path.read_bytes())
+          audit = report['oversight']
+          custody = os.environ.get('CUSTODY') or 'unknown'
+          passed = (custody == os.environ.get('AUDIT_OUTCOME') == os.environ.get('BEFORE_ARCHIVE') == 'success'
+                    and audit['action'] == 'NONE' and audit['state'] == 'passed' and audit['severity'] == 'none')
+          report['reviewEvidence'] = {'custody': custody, 'preArchive': 'complete' if passed else 'hold'}
+          path.write_text(json.dumps(report, separators=(',', ':')) + chr(10))
+          if not passed:
+              print('::error::Review incomplete or adverse. Custody status is recorded in the signed report.')
+          PYTHON
           printf 'report_b64=%s\n' "$(base64 -w0 oversight-report.json)" >> "$GITHUB_OUTPUT"
 
       - name: Fail after preserving independent evidence
@@ -299,6 +318,7 @@ jobs:
           age = (datetime.datetime.now(datetime.timezone.utc) - stamp).total_seconds()
           audit = r['oversight']
           if not (0 <= age <= 900 and r['independent'] is True and
+                  r['reviewEvidence'] == {'custody':'success','preArchive':'complete'} and
                   audit['state'] == 'passed' and audit['action'] == 'NONE' and
                   audit['severity'] == 'none' and os.environ['CORE'] and
                   r['crucibleCommit'] == os.environ['CORE'] and
