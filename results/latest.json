@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "crucibleCommit": "c36032b42367be9c3f8bb8bfddab83aee7b7c848",
+  "crucibleCommit": "24bb8dd5cfa4ce62eb4584b1217d44777ce9fb47",
   "learningWorkerCommit": "44933a5ced7225ad08aa2a140062ed7416c79c57",
   "oversight": {
     "state": "passed",
@@ -28,7 +28,7 @@
     }
   },
   "manifests": [],
-  "generatedAt": "2026-12-30T05:58:27.243Z",
+  "generatedAt": "2026-12-30T14:01:26.749Z",
   "independent": true,
   "assimilatedRecords": 0,
   "proofStageSatisfied": false
